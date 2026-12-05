@@ -47,7 +47,7 @@ def _():
     **Write a story with a strong open model while you steer *how* it writes, by pushing on the model's own activations instead of only asking it.**
 
     1. **GPU (first time in your copy):** click the specs button at the top of the notebook (it shows *4 CPU · 32 GiB*) → under *GPU* pick **RTX Pro 6000 (Blackwell)** → **Apply and restart**, then run all cells (▶ at the bottom right).
-    2. **Load the model** below. The first load downloads the model (about 55 GB for the 27B, several minutes); it stays cached for the session.
+    2. Press **▶ Start model** below. In a new session it downloads the model (about 2 minutes for the 27B) and loads it (under a minute); if it is already loaded, it just says so.
     3. Type a premise, set the dials in the **left sidebar**, press **✍ Write**. Move dials between presses, rewind from any sentence, compare steered and plain writing in a blind test.
 
     *Tip:* press `Ctrl + .` for the app view, which hides the code. *Privacy:* molab notebooks are public but unlisted, and anyone with **your** notebook's link can see its last outputs, so don't pass your own link around if the story is private.
@@ -89,7 +89,7 @@ def _(MODEL_CHOICES, env, ui_make):
     _default = _keys[0] if (env["gpu"] and env["cuda_ok"]) else _keys[-1]
     model_dd = ui_make(mo.ui.dropdown, options=MODEL_CHOICES, value=_default, label="Model")
     other_model = ui_make(mo.ui.text, value="", placeholder="optional: any other Hugging Face model id", label="or")
-    load_btn = ui_make(mo.ui.button, label="⬇ Load model", value=0, on_click=lambda v: v + 1, kind="success")
+    load_btn = ui_make(mo.ui.button, label="▶ Start model", value=0, on_click=lambda v: v + 1, kind="success")
     mo.vstack(
         [
             mo.md("## 1 · Model"),
@@ -118,6 +118,10 @@ def _(
     mo.stop(not new_click(load_btn, "load", clicks), engine_status(get_engine()))
     _choice = (other_model.value or "").strip() or model_dd.value
     _old = get_engine()
+    mo.stop(
+        _old is not None and _old.model_id == _choice,
+        mo.vstack([mo.callout(mo.md("Already loaded in this session: just write."), kind="success"), engine_status(_old)]),
+    )
     if _old is not None:
         set_engine(None)
         _old.unload()
@@ -2066,7 +2070,7 @@ def _(
         kind = "mock"
 
         def __init__(self, delay=0.004):
-            self.model_id = "practice (no model)"
+            self.model_id = "practice"
             self.n_layers, self.hidden = 12, 16
             self.units, self.sep, self.norm_ref, self.stats = {}, {}, {}, {}
             self.has_think = False
@@ -2251,7 +2255,7 @@ def _(
 
     def engine_status(engine):
         if engine is None:
-            return mo.callout(mo.md("No model loaded yet. Pick one and press **⬇ Load model**."), kind="neutral")
+            return mo.callout(mo.md("No model loaded yet. Pick one and press **▶ Start model**."), kind="neutral")
         st = engine.stats
         bits = [f"**{engine.model_id}** is ready", f"{engine.n_layers} layers", f"{len(engine.units)} dials built"]
         if engine.kind == "real":

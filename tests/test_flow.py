@@ -192,7 +192,7 @@ def test_export_then_import_into_fresh_notebook(nb):
     walk(export)
     assert set(files) == {"story.md", "steer-studio-session.json", "steer-studio-dials.json", "steer-studio-presets.json"}
     session = files["steer-studio-session.json"]
-    assert json.loads(session)["model"] == "practice (no model)"
+    assert json.loads(session)["model"] == "practice"
 
     fresh = Notebook()
     fresh.G["MockEngine"].__init__.__defaults__ = (0,)
@@ -259,3 +259,10 @@ def test_calibrate_uses_the_chosen_dial(nb):
     nb.click("cal_btn")
     out = text_of(nb.outputs[nb.cell_reading("cal_btn", "calibrate_dial")])
     assert "**mood** stays readable" in out
+
+
+def test_start_twice_keeps_the_loaded_model(nb):
+    eng = nb.state("engine")
+    nb.click("load_btn")
+    assert nb.state("engine") is eng
+    assert "Already loaded" in text_of(nb.outputs[nb.cell_reading("load_btn", "load_engine")])
