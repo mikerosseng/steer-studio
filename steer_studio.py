@@ -46,7 +46,7 @@ def _():
 
     **Write a story with a strong open model while you steer *how* it writes, by pushing on the model's own activations instead of only asking it.**
 
-    1. **GPU (first time in your copy):** click the specs button at the top of the notebook (it shows *4 CPU · 32 GiB*) → under *GPUs* pick **RTX Pro 6000** → **Save and restart**.
+    1. **GPU (first time in your copy):** click the specs button at the top of the notebook (it shows *4 CPU · 32 GiB*) → under *GPU* pick **RTX Pro 6000 (Blackwell)** → **Apply and restart**, then run all cells (▶ at the bottom right).
     2. **Load the model** below. The first load downloads the model (about 55 GB for the 27B, several minutes); it stays cached for the session.
     3. Type a premise, set the dials in the **left sidebar**, press **✍ Write**. Move dials between presses, rewind from any sentence, compare steered and plain writing in a blind test.
 
@@ -69,7 +69,7 @@ def _(environment_report):
         if env["qwen35"]
         else (f"⚠️ {env['transformers']}: too old for Qwen3.5" if env["transformers"] else "❌ missing")
     )
-    _disk = f"{env['disk_free_gb']:.0f} GB" if env["disk_free_gb"] is not None else "unknown"
+    _disk = ("no limit reported" if env["disk_free_gb"] > 1e6 else f"{env['disk_free_gb']:.0f} GB") if env["disk_free_gb"] is not None else "unknown"
     _rows = [("GPU", _gpu), ("PyTorch", env["torch"] or "❌ missing"), ("transformers", _tf), ("Free disk for models", _disk)]
     _table = "".join(f"<tr><td style='padding:2px 12px 2px 0'><b>{html.escape(a)}</b></td><td>{html.escape(b)}</td></tr>" for a, b in _rows)
     _notes = "".join(f"<li>{html.escape(n)}</li>" for n in env["notes"])
@@ -185,10 +185,10 @@ def _(ui_make):
     guard_ui = ui_make(mo.ui.switch, value=True, label="Coherence guard")
     guard_thr = ui_make(
         mo.ui.slider,
-        start=3.0,
+        start=1.5,
         stop=8.0,
         step=0.1,
-        value=5.0,
+        value=4.0,
         label="guard limit (lower = stricter)",
         debounce=True,
         show_value=True,
@@ -739,7 +739,7 @@ def _(get_props, ui_make):
     prop_pick = mo.ui.array(
         [mo.ui.checkbox(value=True, label=f"**{p['left']} ↔ {p['right']}** · {p.get('why', '')}") for p in _props]
     )
-    mo.vstack([prop_pick, prop_make_btn]) if _props else mo.md("")
+    mo.vstack([prop_pick[i] for i in range(len(_props))] + [prop_make_btn]) if _props else mo.md("")
     return (prop_make_btn, prop_pick)
 
 
@@ -2134,7 +2134,7 @@ def _(
             return {"text": text, "ids": None, "finished": n_sent is None, "interrupted": interrupted, "seconds": time.time() - t0, "tokens": len(text.split())}
 
         def nll(self, prompt, gen_ids):
-            return 2.4 + 0.45 * self._last_strength**2
+            return 0.7 + 0.6 * self._last_strength**2  # roughly the 27B: 0.66 plain, ~2.5 at strength 2
 
         def free_text(self, system, user, max_new=500, temperature=0.6):
             return self.generate(self.chat(system, user), n_sent=None)["text"]
@@ -2364,7 +2364,7 @@ def _(
         rb = write_passage(engine, story, premise, bank, vals, cfg, mode_b, n_sent, on_live=on_live_b, seed=seed)
         return ra, rb, seed
 
-    def calibrate_dial(engine, story, premise, bank, cfg, dial, strengths=(0.0, 1.0, -1.0, 2.0, -2.0, 3.0, 4.0), n_sent=2, on_row=None):
+    def calibrate_dial(engine, story, premise, bank, cfg, dial, strengths=(0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0), n_sent=2, on_row=None):
         """Same seed, one dial, several strengths at overall strength 1.0. Suggests the overall
         strength that keeps the slider's range (±2) inside the readable zone."""
         seed = cfg.get("seed") or random.randint(1, 2**31 - 1)

@@ -228,7 +228,7 @@ def test_write_passage_basic_and_modes():
     lives = []
     r = G["write_passage"](e, [], "", G["builtin_dials"](), {"tension": 1.0}, CFG, "real", 3, on_live=lambda t, s: lives.append(t))
     assert len(r["entries"]) == 3 and r["entries"][0]["vals"] == {"tension": 1.0} and r["entries"][0]["gain"] == 1.0
-    assert lives and r["entries"][0]["guard"]["nll"] == pytest.approx(2.4 + 0.45)
+    assert lives and r["entries"][0]["guard"]["nll"] == pytest.approx(0.7 + 0.6)
     r2 = G["write_passage"](e, r["entries"], "", G["builtin_dials"](), {"tension": 1.0}, CFG, "off", 2)
     assert r2["entries"][0]["vals"] == {} and r2["entries"][0]["gain"] is None
     assert r2["entries"][0]["text"].startswith(" ")

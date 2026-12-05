@@ -7,7 +7,7 @@ Everything runs inside the marimo editor: no server, no tunnel, no outside inter
 ## Use it
 
 1. Open the notebook in molab and **fork it** into your own workspace.
-2. Turn on the GPU in your copy: the specs button at the top (*4 CPU · 32 GiB*) → *GPUs* → **RTX Pro 6000** → **Save and restart**.
+2. Turn on the GPU in your copy: the specs button at the top (*4 CPU · 32 GiB*) → *GPU* → **RTX Pro 6000 (Blackwell)** → **Apply and restart**, then run all cells.
 3. Press **⬇ Load model**. The first load downloads about 55 GB (several minutes).
 4. Press **📏 Calibrate** once (section 6). It sets *Overall strength* so the dials' full range stays readable on this model.
 5. Type a premise, set the dials in the left sidebar, press **✍ Write**. `Ctrl + .` switches to the app view without code.
