@@ -317,3 +317,28 @@ def test_spaceship_view_shows_readings_after_write(nb):
     nb.set("view_sw", False)
     pane = text_of(nb.outputs[nb.cell_reading("write_btn", "write_passage")])
     assert "ss-pane" in pane and "sp-pane" not in pane
+
+
+def test_check_button_runs_every_step_and_touches_nothing(nb):
+    nb.set("dial_ui", 0.5, key="mood")
+    nb.click("write_btn")
+    story = [e["text"] for e in nb.state("story")]
+    bank = [d["name"] for d in nb.state("bank")]
+    vals = dict(nb.state("vals"))
+    units = set(nb.state("engine").units)
+    nb.click("check_btn")
+    out = text_of(nb.outputs[nb.cell_reading("check_btn", "run_checks")])
+    assert "12 of 12 passed" in out, out[:3000]
+    assert '"format": "steer-studio.check.v1"' in out  # the downloadable report
+    assert [e["text"] for e in nb.state("story")] == story
+    assert [d["name"] for d in nb.state("bank")] == bank
+    assert nb.state("vals") == vals
+    assert set(nb.state("engine").units) == units  # scratch dials removed again
+    nb.set("dial_ui", 1.0, key="tension")  # another input changes: the check does not run again
+    assert "12 of 12 passed" in text_of(nb.outputs[nb.cell_reading("check_btn", "run_checks")])
+
+
+def test_check_button_without_model_warns():
+    n = Notebook()
+    n.click("check_btn")
+    assert "Start the model first" in text_of(n.outputs[n.cell_reading("check_btn", "run_checks")])

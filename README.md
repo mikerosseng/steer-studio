@@ -7,12 +7,14 @@ Everything runs inside the marimo editor: no server, no tunnel, no outside inter
 ## Use it
 
 1. Open the notebook in molab and **fork it** into your own workspace.
-2. Turn on the GPU in your copy: the specs button at the top (*4 CPU · 32 GiB*) → *GPU* → **RTX Pro 6000 (Blackwell)** → **Apply and restart**, then run all cells.
-3. Press **⬇ Load model**. The first load downloads about 55 GB (several minutes).
-4. Press **📏 Calibrate** once (section 6). It sets *Overall strength* so the dials' full range stays readable on this model.
-5. Type a premise, set the dials in the left sidebar, press **✍ Write**. `Ctrl + .` switches to the app view without code.
+2. Turn on the GPU in your copy: the specs button at the top (*4 CPU · 32 GiB*) → *GPU* → **RTX Pro 6000 (Blackwell)** → **Apply and restart**, then press ▶ (run all) once.
+3. **Share → App** and copy the link. From now on open that link, in **one** tab: the model starts by itself, and one bar shows the download (about 55 GB the first time), the load and the dials (about 3 minutes for the 27B).
+4. Optional, once per model: **📏 Calibrate** (section 6) sets *Overall strength* so the dials' full range stays readable.
+5. Type a premise, set the dials in the left sidebar, press **✍ Write**. Drag the **⏱ time knob** back to un-write the future.
 
 No GPU? Choose *Practice mode* to try the whole interface with canned text.
+
+Something wrong? Open **🩺 Check this copy** at the bottom and press it once (about 2 minutes): it tries every part of the studio on the loaded model with a scratch story and gives a report to download.
 
 ## What's inside
 
@@ -42,7 +44,7 @@ molab notebooks are public but unlisted. Anyone with the link to **your** copy c
 `tests/` runs the notebook's cells without marimo, torch or a GPU, through a small stand-in for marimo (`tests/fakemo`) and the practice engine:
 
 ```
-python -m pytest -q tests          # 58 tests: logic, steering math (numpy), full click-through
+python -m pytest -q tests          # 60 tests: logic, steering math (numpy), full click-through
 python tools/cellcheck.py steer_studio.py   # marimo rules: one definer per name, no cycles, signatures
 ```
 

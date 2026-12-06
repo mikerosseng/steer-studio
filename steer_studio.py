@@ -1055,6 +1055,307 @@ def _(auto_sw, clicks, get_engine, set_auto):
 
 
 @app.cell(hide_code=True)
+def _(
+    STUDIO_VERSION,
+    compare_pair,
+    export_story_json,
+    is_interrupt,
+    mix_spec,
+    parse_import,
+    passages_spec,
+    propose_dials,
+    read_sentences,
+    words_spec,
+    write_passage,
+):
+    CHECK_PREMISE = "A night-shift nurse hears her own name called from an empty ward."
+    CHECK_CALM = (
+        "The kitchen was warm and bright. Mum hummed while the kettle boiled, the dog snored by the door, "
+        "and someone had left a plate of biscuits on the table for whoever came in first."
+    )
+    CHECK_TENSE = (
+        "The corridor went on too long. Every door was shut, every light buzzed, and somewhere behind her "
+        "the footsteps stopped exactly when she stopped, as if they had been waiting for her to notice."
+    )
+    CHECK_STEPS = [
+        "write · real steering, dial pushed up",
+        "write · same seed, dial pushed down",
+        "margin readings follow the dial",
+        "compare · steered vs plain, same seed",
+        "write · instruction only",
+        "write · steering + instruction",
+        "time knob · keep 1 sentence, write again",
+        "own dial · two words",
+        "own dial · two passages",
+        "mix · two dials as one",
+        "dials proposed from the story",
+        "export → import",
+    ]
+
+    def gpu_numbers():
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                free, total = torch.cuda.mem_get_info()
+                return {
+                    "used_gb": round((total - free) / 1e9, 1),
+                    "peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 1),
+                    "total_gb": round(total / 1e9, 1),
+                }
+        except Exception:
+            pass
+        return {}
+
+    def kernel_flags():
+        import importlib.util
+
+        return {m: importlib.util.find_spec(m) is not None for m in ("fla", "causal_conv1d")}
+
+    def run_checks(engine, bank, cfg, env=None, on_row=None):
+        """One press: try every part of the studio on the loaded model with a scratch story.
+        Nothing here touches the person's story, dials, presets or settings."""
+        c = {**cfg, "seed": 1234}
+        names = [n for n in (d["name"] for d in bank) if n in engine.units and not str(n).startswith("check-")]
+        dial = "tension" if "tension" in names else (names[0] if names else None)
+        other = next((n for n in ("humour", "mood", "pace") if n in names and n != dial), next((n for n in names if n != dial), None))
+        rows, made, keep = [], [], {}
+        t_all = time.time()
+
+        def text_of(entries):
+            return "".join(e["text"] for e in entries).strip()
+
+        def step(name, fn):
+            if on_row:
+                on_row(rows, name)
+            t0 = time.time()
+            row = {"step": name, "ok": False, "s": 0.0, "info": ""}
+            try:
+                ok, info = fn()
+                row.update(ok=bool(ok), info=str(info))
+            except BaseException as e:
+                if is_interrupt(e):
+                    raise
+                row.update(ok=False, info=f"{type(e).__name__}: {str(e)[:300]}")
+            row["s"] = round(time.time() - t0, 1)
+            rows.append(row)
+            return row
+
+        def write(story, vals, mode, n, cfg_=None):
+            r = write_passage(engine, story, CHECK_PREMISE, bank + made, vals, cfg_ or c, mode, n)
+            if r["interrupted"]:
+                raise KeyboardInterrupt("stopped")
+            return r
+
+        def s_up():
+            r = write([], {dial: 1.5}, "real", 3)
+            res = r["attempts"][-1]["res"]
+            g = r["entries"][0]["guard"] if r["entries"] else {}
+            keep["up"], keep["tps"] = r["entries"], round(res["tokens"] / max(res["seconds"], 1e-6), 1)
+            return bool(r["entries"]), (
+                f"{dial} +1.5 · {len(r['entries'])} sentences · {res['tokens']} tokens · {keep['tps']} tokens/s"
+                f" · guard {g.get('nll')} at {int(100 * (g.get('mult') or 1))} %"
+            )
+
+        def s_down():
+            r = write([], {dial: -1.5}, "real", 3)
+            keep["down"] = r["entries"]
+            return bool(r["entries"]) and text_of(r["entries"]) != text_of(keep.get("up", [])), f"{dial} −1.5 · {len(r['entries'])} sentences · differs from +1.5"
+
+        def s_read():
+            def mean_of(entries):
+                reads = read_sentences(engine, entries, CHECK_PREMISE, bank, c)
+                vals = [r.get(dial) for r in reads if r.get(dial) is not None]
+                return sum(vals) / len(vals) if vals else None
+
+            up, down = mean_of(keep["up"]), mean_of(keep["down"])
+            keep["read_up"], keep["read_down"] = up, down
+            if up is None or down is None:
+                return False, "no readings came back"
+            return up > down, f"{dial} reads {up:+.2f} when pushed up, {down:+.2f} when pushed down"
+
+        def s_compare():
+            ra, rb, seed = compare_pair(engine, [], CHECK_PREMISE, bank, {dial: 1.5}, c, "real", "off", 2)
+            ta, tb = text_of(ra["entries"]), text_of((rb or {}).get("entries", []))
+            keep["plain"] = tb
+            na, nb = ra["entries"][0]["guard"].get("nll") if ra["entries"] else None, (rb["entries"][0]["guard"].get("nll") if rb and rb["entries"] else None)
+            return bool(ta and tb and ta != tb), f"seed {seed} · steered and plain differ · readability {na} vs {nb}"
+
+        def s_mode(mode):
+            def f():
+                r = write([], {dial: 1.5}, mode, 1)
+                return bool(r["entries"]), f"{len(r['entries'])} sentence · {text_of(r['entries'])[:60]}…"
+
+            return f
+
+        def s_knob():
+            story = list(keep["up"])
+            if len(story) < 2:
+                return False, "the first passage had fewer than 2 sentences"
+            r = write(story[:1], {dial: 1.5}, "real", 2, {**c, "seed": 4321})
+            new = story[:1] + r["entries"]
+            same_start = new[0]["text"] == story[0]["text"]
+            changed = text_of(new[1:]) != text_of(story[1:])
+            return same_start and bool(r["entries"]), f"kept sentence 1 · {len(r['entries'])} new · future changed: {'yes' if changed else 'no'}"
+
+        def s_words():
+            spec = words_spec("check-words", "cheerful", "gloomy")
+            info = engine.build_dial(spec)
+            made.append(spec)
+            r = write([], {spec["name"]: 1.5}, "real", 1)
+            return bool(r["entries"]) and spec["name"] in engine.units, f"cheerful ↔ gloomy · separation {info.get('sep')} · wrote {len(r['entries'])} sentence"
+
+        def s_passages():
+            spec = passages_spec("check-passages", CHECK_CALM, CHECK_TENSE)
+            info = engine.build_dial(spec)
+            made.append(spec)
+            r = write([], {spec["name"]: 1.5}, "real", 1)
+            return bool(r["entries"]) and spec["name"] in engine.units, f"calm kitchen ↔ tense corridor · separation {info.get('sep')} · wrote {len(r['entries'])} sentence"
+
+        def s_mix():
+            if not other:
+                return False, "needs two dials"
+            spec = mix_spec("check-mix", {dial: 1.0, other: 0.5}, bank)
+            info = engine.build_dial(spec)
+            made.append(spec)
+            return spec["name"] in engine.units, f"{dial} + ½ {other} · scale {info.get('scale')}"
+
+        def s_propose():
+            src = keep.get("up") or [{"text": CHECK_TENSE}]
+            props, raw = propose_dials(engine, src, CHECK_PREMISE, 3)
+            pairs = ", ".join(f"{p['left']} ↔ {p['right']}" for p in props)
+            return bool(props), (pairs or f"could not read the answer: {raw[:120]!r}")
+
+        def s_export():
+            story = keep.get("up") or []
+            js = export_story_json(story, CHECK_PREMISE, bank + made, {dial: 1.5}, [dial], {"check preset": {dial: 1.0}}, engine.model_id, c)
+            back = parse_import(js)
+            same_story = [e["text"] for e in back["story"]] == [e["text"] for e in story]
+            same_dials = sorted(d["name"] for d in back["dials"]) == sorted(d["name"] for d in bank + made if d.get("kind") != "builtin")
+            ok = same_story and same_dials and "check preset" in back["presets"]
+            return ok, f"{len(js) // 1024 + 1} KB · {len(back['story'])} sentences, {len(back['dials'])} own dials, presets back"
+
+        plan = [s_up, s_down, s_read, s_compare, s_mode("instruction"), s_mode("both"), s_knob, s_words, s_passages, s_mix, s_propose, s_export]
+        try:
+            if dial is None:
+                rows.append({"step": "dials", "ok": False, "s": 0.0, "info": "no dials are built on this model"})
+            else:
+                for name, fn in zip(CHECK_STEPS, plan):
+                    step(name, fn)
+        finally:
+            for spec in made:
+                for store in (engine.units, getattr(engine, "sep", {}), getattr(engine, "half", {})):
+                    store.pop(spec["name"], None)
+        e = env or {}
+        report = {
+            "format": "steer-studio.check.v1",
+            "version": STUDIO_VERSION,
+            "when": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "model": engine.model_id,
+            "engine": engine.kind,
+            "passed": sum(1 for r in rows if r["ok"]),
+            "total": len(rows),
+            "seconds": round(time.time() - t_all, 1),
+            "tokens_per_s": keep.get("tps"),
+            "readings": {"up": keep.get("read_up"), "down": keep.get("read_down")},
+            "env": {k: e.get(k) for k in ("gpu", "gpu_mem_gb", "cc", "torch", "transformers")},
+            "start": dict(engine.stats),
+            "gpu": gpu_numbers(),
+            "kernels": kernel_flags(),
+            "settings": {k: c.get(k) for k in ("gain", "guard_threshold", "band_lo", "band_hi", "push", "cap", "keep_scale", "temperature", "top_p")},
+            "steps": rows,
+            "samples": {"up": text_of(keep.get("up", []))[:240], "down": text_of(keep.get("down", []))[:240], "plain": (keep.get("plain") or "")[:240]},
+        }
+        return report
+
+    def checks_view(rows, report=None, running=None):
+        trs = []
+        for r in rows:
+            mark = "✅" if r["ok"] else "❌"
+            trs.append(
+                f"<tr><td style='padding:3px 8px'>{mark}</td><td style='padding:3px 8px;white-space:nowrap'>{html.escape(r['step'])}</td>"
+                f"<td style='padding:3px 8px;color:#888;white-space:nowrap'>{r['s']:.1f} s</td><td style='padding:3px 8px'>{html.escape(r['info'])}</td></tr>"
+            )
+        if running:
+            trs.append(f"<tr><td style='padding:3px 8px'>⏳</td><td style='padding:3px 8px' colspan=3>{html.escape(running)}…</td></tr>")
+            done = len(rows)
+            trs.extend(
+                f"<tr><td style='padding:3px 8px;color:#aaa'>·</td><td style='padding:3px 8px;color:#aaa' colspan=3>{html.escape(s)}</td></tr>"
+                for s in CHECK_STEPS[done + 1 :]
+            )
+        table = mo.Html(f"<table style='font-size:.85rem;border-collapse:collapse'>{''.join(trs)}</table>")
+        if report is None:
+            return table
+        js = json.dumps(report, ensure_ascii=False, indent=1)
+        good = report["passed"] == report["total"]
+        head = mo.callout(
+            mo.md(
+                f"**{report['passed']} of {report['total']} passed** in {report['seconds']:.0f} s · "
+                f"{report.get('tokens_per_s') or '–'} tokens/s · version {html.escape(report['version'])}. "
+                "Send the report to Claude: download it below and drop the file into the chat, "
+                "or open *report text* and copy it."
+            ),
+            kind="success" if good else "warn",
+        )
+        return mo.vstack(
+            [
+                head,
+                table,
+                mo.download(data=js.encode("utf-8"), filename="steer-studio-check.json", mimetype="application/json", label="⬇ Report (.json)"),
+                mo.Html(
+                    "<details><summary>report text</summary>"
+                    f"<pre style='white-space:pre-wrap;font-size:.72rem;max-height:24rem;overflow:auto'>{html.escape(js)}</pre></details>"
+                ),
+            ]
+        )
+    return (
+        CHECK_CALM,
+        CHECK_PREMISE,
+        CHECK_STEPS,
+        CHECK_TENSE,
+        checks_view,
+        gpu_numbers,
+        kernel_flags,
+        run_checks,
+    )
+
+
+@app.cell(hide_code=True)
+def _(STUDIO_VERSION, ui_make):
+    check_btn = ui_make(mo.ui.button, label="🩺 Check this copy", value=0, on_click=lambda v: v + 1)
+    mo.accordion(
+        {
+            "🩺 Check this copy (for troubleshooting)": mo.vstack(
+                [
+                    mo.md(
+                        "One press tries every part of the studio on the loaded model with a scratch story: writing up and down, "
+                        "the margin readings, compare, instruction modes, the time knob, both kinds of own dial, a mix, "
+                        "suggestions and export/import. About 2 minutes with the 27B. Your story, dials and settings are not touched. "
+                        f"Version: *{STUDIO_VERSION}*."
+                    ),
+                    check_btn,
+                ]
+            )
+        }
+    )
+    return (check_btn,)
+
+
+@app.cell(hide_code=True)
+def _(check_btn, checks_view, cfg, clicks, env, error_view, get_bank, get_engine, new_click, run_checks, shown):
+    mo.stop(not new_click(check_btn, "check", clicks), shown.get("check"))
+    _engine = get_engine()
+    mo.stop(_engine is None, mo.callout(mo.md("Start the model first (section 1), then press 🩺 again."), kind="warn"))
+    try:
+        _rep = run_checks(_engine, list(get_bank()), cfg, env, on_row=lambda rows, nxt: mo.output.replace(checks_view(rows, None, nxt)))
+    except Exception as _e:
+        mo.stop(True, error_view("The check stopped", _e))
+    shown["check"] = checks_view(_rep["steps"], _rep)
+    shown["check"]
+    return
+
+
+@app.cell(hide_code=True)
 def _():
     mo.md(r"""
     ---
@@ -1096,6 +1397,8 @@ def _():
     def slider_value(v, lo=-2.0, hi=2.0, step=0.05):
         v = min(max(float(v or 0.0), lo), hi)
         return round(round(v / step) * step, 2)
+
+    STUDIO_VERSION = "2026-12-06 · check"
 
     MODEL_CHOICES = {
         "Qwen3.5-27B · best writing · ready in about 3 min": "Qwen/Qwen3.5-27B",
@@ -1601,6 +1904,7 @@ def _():
         OPENERS,
         PROPOSE_PROMPT,
         PROPOSE_SYSTEM,
+        STUDIO_VERSION,
         TERMINATORS,
         THINK_TAGS,
         WRITER_SYSTEM,
@@ -2393,7 +2697,8 @@ def _(
             elif self._last_strength > 3.2:
                 text = " the the the the the dark dark dark dark." * 2
             else:
-                vals = hint.get("vals") or {}
+                # like the real model: the dials only count when they steer or are written into the prompt
+                vals = (hint.get("vals") or {}) if (deltas or "Style for the next sentences" in (prompt or "")) else {}
                 scored = sorted(MOCK_CORPUS, key=lambda st: -(sum(vals.get(k, 0) * w for k, w in st[1].items()) + rng.uniform(0, 0.8)))
                 picks = rng.sample(scored[:6], k=min(n_sent, 6))
                 text = " " + " ".join(p[0] for p in picks) + " Then"
