@@ -2075,12 +2075,56 @@ def _(
                 self.hidden = int(out.shape[-1])
             return out
 
+        def _token_ranges(self, text, spans):
+            import bisect
+
+            enc = self.tok(text, add_special_tokens=False, return_offsets_mapping=True)
+            starts = [a for a, _b in enc["offset_mapping"]]
+            out = []
+            for a, b in spans:
+                i = max(0, bisect.bisect_right(starts, a) - 1)
+                j = max(i + 1, bisect.bisect_left(starts, b))
+                out.append((i, j))
+            return enc["input_ids"], out
+
+        def _span_means(self, texts, spans, layers=None):
+            """Mean activation over a character span of each text: [N, layers, hidden] (float32, CPU)."""
+            import torch
+
+            layers = list(range(self.n_layers)) if layers is None else layers
+            rows = []
+            with registry().gen_lock:
+                for text, span in zip(texts, spans):
+                    ids, (rng,) = self._token_ranges(text, [span])
+                    got = {}
+
+                    def make(li, rng=rng):
+                        def hook(_m, _i, out):
+                            got[li] = output_hidden(out)[0, rng[0] : rng[1]].float().mean(0).cpu()
+
+                        return hook
+
+                    handles = [self.layers[li].register_forward_hook(make(li)) for li in layers]
+                    try:
+                        with torch.no_grad():
+                            try:
+                                self.model(input_ids=torch.tensor([ids], device=self.device), use_cache=False, logits_to_keep=1)
+                            except TypeError:
+                                self.model(input_ids=torch.tensor([ids], device=self.device), use_cache=False)
+                    finally:
+                        for h in handles:
+                            h.remove()
+                    rows.append(torch.stack([got[li] for li in layers]))
+            return torch.stack(rows)
+
         def calibrate_norms(self):
-            texts = [self.chat(WRITER_SYSTEM, user_message("", ""), f) for f in fragments()]
+            head = self.chat(WRITER_SYSTEM, user_message("", ""), "")
+            texts = [head + f for f in fragments()]
             x = self._capture(texts)
             norms = x.norm(dim=-1).mean(0)
             self.norm_ref = {i: float(norms[i]) for i in range(self.n_layers)}
-            self.neutral = x.mean(0)  # [layers, hidden]: the centre for readings
+            # neutral writing, averaged over each fragment's own tokens: the yardstick for readings
+            self.neutral = self._span_means(texts, [(len(head), len(t)) for t in texts])
 
         def build_dial(self, spec, progress=None):
             name = spec["name"]
@@ -2224,43 +2268,41 @@ def _(
             r = self.generate(self.chat(system, user, ""), {}, True, n_sent=None, temperature=temperature, top_p=0.9, max_new=max_new)
             return r["text"]
 
-        def readout(self, prompt, char_ends, names, layer, texts=None):
-            """Per sentence: (activation at its last token − neutral centre) · dial direction, in half-ranges (±1 ≈ the dial's own poles)."""
-            import bisect
+        def readout(self, prompt, spans, names, layer, texts=None):
+            """Per sentence and dial: how far the sentence's mean activation lies along the dial direction,
+            in standard deviations of neutral writing, squashed to −1…+1."""
+            import math
 
             import torch
 
-            enc = self.tok(prompt, return_tensors="pt", add_special_tokens=False, return_offsets_mapping=True)
-            starts = [a for a, _b in enc["offset_mapping"][0].tolist()]
-            idx = [max(0, bisect.bisect_left(starts, end) - 1) for end in char_ends]
-            ids = enc["input_ids"].to(self.device)
+            ids, ranges = self._token_ranges(prompt, spans)
             got = {}
 
             def hook(_m, _i, out):
-                got["h"] = output_hidden(out)[0, idx].float()
+                h = output_hidden(out)[0].float()
+                got["m"] = torch.stack([h[a:b].mean(0) for a, b in ranges])
 
             with registry().gen_lock:
                 handle = self.layers[layer].register_forward_hook(hook)
                 try:
                     with torch.no_grad():
                         try:
-                            self.model(input_ids=ids, use_cache=False, logits_to_keep=1)
+                            self.model(input_ids=torch.tensor([ids], device=self.device), use_cache=False, logits_to_keep=1)
                         except TypeError:
-                            self.model(input_ids=ids, use_cache=False)
+                            self.model(input_ids=torch.tensor([ids], device=self.device), use_cache=False)
                 finally:
                     handle.remove()
-            h = got["h"]
-            centre = self.neutral[layer].to(h.device) if self.neutral is not None else None
-            out = [{} for _ in idx]
+            m = got["m"]
+            ref = self.neutral[:, layer].to(m.device) if self.neutral is not None else None
+            out = [{} for _ in ranges]
             for name in names:
-                if name not in self.units or name not in self.half:
+                if name not in self.units or ref is None:
                     continue
-                u = self.units[name][layer].to(h.device)
-                c = float(centre @ u) if centre is not None else 0.0
-                half = max(self.half[name][layer], 1e-6)
-                vals = ((h @ u) - c) / half
-                for k, v in enumerate(vals.tolist()):
-                    out[k][name] = round(max(-1.5, min(1.5, v)), 3)
+                u = self.units[name][layer].to(m.device).float()
+                base = ref @ u
+                mu, sd = float(base.mean()), max(float(base.std()), 1e-6)
+                for k, v in enumerate(((m @ u - mu) / sd).tolist()):
+                    out[k][name] = round(math.tanh(v / 3.0), 3)
             return out
 
     MOCK_CORPUS = [
@@ -2374,9 +2416,9 @@ def _(
         def nll(self, prompt, gen_ids):
             return 0.7 + 0.6 * self._last_strength**2  # roughly the 27B: 0.66 plain, ~2.5 at strength 2
 
-        def readout(self, prompt, char_ends, names, layer, texts=None):
+        def readout(self, prompt, spans, names, layer, texts=None):
             tags = {t: w for t, w in MOCK_CORPUS}
-            return [{n: float(tags.get((t or "").strip(), {}).get(n, 0.0)) for n in names} for t in (texts or [""] * len(char_ends))]
+            return [{n: float(tags.get((t or "").strip(), {}).get(n, 0.0)) for n in names} for t in (texts or [""] * len(spans))]
 
         def free_text(self, system, user, max_new=500, temperature=0.6):
             return self.generate(self.chat(system, user), n_sent=None)["text"]
@@ -2465,7 +2507,7 @@ def _(
     .sp-pane{background:#0b0b0d;color:#d6d6d6;font-family:'JetBrains Mono','Fira Code',ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.6;padding:18px 12px;border-radius:10px;overflow-x:auto;min-height:9rem}
     .sp-row{display:grid;grid-template-columns:3ch 9ch 65ch minmax(18ch,1fr);column-gap:12px;white-space:pre;min-height:1.6em}
     .sp-num{color:#4d4d4d;text-align:right}
-    .sp-bar{color:#2c2c2c;letter-spacing:-1px}.sp-bar b{color:#8a8a8a;font-weight:normal}
+    .sp-bar{color:#1d1d20;letter-spacing:-1px}.sp-bar b{color:#8a8a8a;font-weight:normal}
     .sp-future{opacity:.22}.sp-live{background:rgba(255,255,255,.09)}.sp-you{color:#8fb4ff}
     .sp-last{text-decoration:underline;text-decoration-color:#6b6b6b;text-underline-offset:3px}
     .sp-note{color:#bdbdbd;font-size:11.5px;white-space:nowrap}.sp-dot{color:#e5533d}.sp-pct{color:#e5533d}
@@ -2577,14 +2619,14 @@ def _(
         text = story_text(story)
         prompt = engine.chat(WRITER_SYSTEM, user_message(premise, "", started=True), text)
         base = len(prompt) - len(text)
-        ends, pos = [], base
+        spans, pos = [], base
         for e in story:
+            spans.append((pos, pos + len(e["text"])))
             pos += len(e["text"])
-            ends.append(pos)
         band = layer_band(engine.n_layers, cfg["band_lo"], cfg["band_hi"])
         layer = band[len(band) // 2] if band else engine.n_layers // 2
         names = [d["name"] for d in bank if d.get("kind") != "mix"]
-        return engine.readout(prompt, ends[start:], names, layer, texts=[e["text"] for e in story[start:]])
+        return engine.readout(prompt, spans[start:], names, layer, texts=[e["text"] for e in story[start:]])
 
     def two_column_view(t1, x1, t2, x2, note="", live=None):
         def col(t, x, lv):

@@ -388,3 +388,26 @@ def test_spaceship_view_notes_gutter_and_cut():
     live_out = G["spaceship_view"]([e1], None, bank, live=" And then").value
     assert "sp-live" in live_out and "sp-cursor" in live_out
     assert "Your story appears here" in G["spaceship_view"]([], None, bank).value
+
+
+def test_token_ranges_cover_each_sentence():
+    import re as _re
+
+    class Tok:
+        def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+            toks = [(m.start(), m.end()) for m in _re.finditer(r"<[^>]*>|\s*[^\s<]+", text)]
+            return {"input_ids": list(range(len(toks))), "offset_mapping": toks}
+
+    se = G["SteerEngine"]("x")
+    se.tok = Tok()
+    head = "<sys>Write.</sys>"
+    story = ["It was late.", " She knocked twice.", "\n\nNobody came."]
+    text = head + "".join(story)
+    spans, pos = [], len(head)
+    for t in story:
+        spans.append((pos, pos + len(t)))
+        pos += len(t)
+    ids, ranges = se._token_ranges(text, spans)
+    toks = se.tok(text)["offset_mapping"]
+    pieces = ["".join(text[a:b] for a, b in toks[i:j]).strip() for i, j in ranges]
+    assert pieces == ["It was late.", "She knocked twice.", "Nobody came."]
