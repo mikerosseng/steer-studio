@@ -142,7 +142,18 @@ def _(
     try:
         _engine = load_engine(_choice, get_bank(), _progress, env)
     except Exception as _e:
-        mo.stop(True, error_view("Loading failed", _e))
+        gc.collect()
+        _oom = "out of memory" in str(_e).lower() or "GPU is already full" in str(_e)
+        mo.stop(
+            True,
+            mo.vstack(
+                ([mo.callout(mo.md(
+                    "**The GPU memory is full.** Close every tab of this notebook, then in molab → *Your work* → "
+                    "this notebook → **⋯ → Shutdown notebook**, wait a minute and open the app link **in one tab only**."
+                ), kind="warn")] if _oom else [])
+                + [error_view("Loading failed", _e)]
+            ),
+        )
     set_engine(_engine)
     engine_status(_engine)
     return
@@ -1678,6 +1689,11 @@ def _(
         return total
 
     MODEL_FILES = ["*.json", "*.safetensors", "*.jinja", "*.txt", "*.model", "*.tiktoken"]
+    GPU_FULL_HELP = (
+        "The GPU is already full ({free:.0f} GB free, the model needs about {need:.0f} GB). "
+        "Usually an earlier start of this notebook still holds a model. Fix: close every tab of this notebook; "
+        "in molab → Your work → this notebook → ⋯ → Shutdown notebook; wait a minute; open the app link in one tab only."
+    )
 
     def fetch_model(repo, on_progress=None):
         """Download a model into the Hugging Face cache, reporting bytes as they arrive."""
@@ -1779,6 +1795,54 @@ def _(
     def output_hidden(out):
         return out[0] if isinstance(out, (tuple, list)) else out
 
+    def registry():
+        """Process-wide store. In app view every browser tab (and every reload) is its own session,
+        and molab can run several sessions in one process: they must share one model, not load one each."""
+        import sys
+        import types
+
+        reg = sys.modules.get("_steer_studio_shared")
+        if reg is None:
+            fresh = types.ModuleType("_steer_studio_shared")
+            fresh.lock = threading.Lock()
+            fresh.gen_lock = threading.RLock()
+            fresh.models = {}
+            reg = sys.modules.setdefault("_steer_studio_shared", fresh)
+        return reg
+
+    def shared_model(key, factory, progress=None, expected=30.0):
+        """Load a model once per process; a second caller waits for the first load and reuses it."""
+        reg = registry()
+        with reg.lock:
+            entry = reg.models.get(key)
+            if entry is None:
+                box = {}
+
+                def run():
+                    try:
+                        box["model"] = factory()
+                    except BaseException as e:  # reported to every waiting caller
+                        box["err"] = e
+
+                entry = {"thread": threading.Thread(target=run, daemon=True), "box": box, "t0": time.time()}
+                reg.models[key] = entry
+                entry["thread"].start()
+        while entry["thread"].is_alive():
+            entry["thread"].join(1.0)
+            if progress:
+                progress("load", min(time.time() - entry["t0"], expected * 0.95), expected, "")
+        if "err" in entry["box"]:
+            with reg.lock:
+                if reg.models.get(key) is entry:
+                    reg.models.pop(key)
+            raise entry["box"]["err"]
+        return entry["box"]["model"]
+
+    def release_model(key):
+        reg = registry()
+        with reg.lock:
+            reg.models.pop(key, None)
+
     class SteerEngine:
         """Real activation steering on a Hugging Face model, through forward hooks on decoder layers."""
 
@@ -1800,6 +1864,7 @@ def _(
             self.has_think = False
             self.eos_ids = []
             self.pad_id = None
+            self.key = None
 
         # ---------- loading
         def load(self, progress=None):
@@ -1822,12 +1887,11 @@ def _(
             self.stats["model_gb"] = round(size / 1e9, 1)
             if progress and size:
                 progress("plan", size, 0)
+            self.key = (os.path.abspath(path), "bf16")
+            shared = self.key in registry().models
             free, _total = torch.cuda.mem_get_info()
-            if size and free < size * 1.05:
-                raise RuntimeError(
-                    f"The GPU has only {free / 1e9:.0f} GB free and this model needs about {size / 1e9:.0f} GB. "
-                    "Another session of this notebook may still hold a model: close its tab and wait a minute, or pick a smaller model."
-                )
+            if size and not shared and free < size * 1.05:
+                raise RuntimeError(GPU_FULL_HELP.format(free=free / 1e9, need=size / 1e9))
             t1 = time.time()
             cfg = AutoConfig.from_pretrained(path)
             arch = (getattr(cfg, "architectures", None) or [None])[0]
@@ -1836,24 +1900,9 @@ def _(
                 cls = transformers.AutoModelForCausalLM
             ver = tuple(int(x) for x in re.findall(r"\d+", transformers.__version__)[:2])
             kw = {"device_map": "cuda", ("dtype" if ver >= (4, 56) else "torch_dtype"): torch.bfloat16}
-            box = {}
-
-            def run():
-                try:
-                    box["model"] = cls.from_pretrained(path, **kw).eval()
-                except BaseException as e:  # reported in the main thread
-                    box["err"] = e
-
-            th = threading.Thread(target=run, daemon=True)
-            th.start()
             expected = max(5.0, size / 2e9) if size else 30.0
-            while th.is_alive():
-                th.join(1.0)
-                if progress:
-                    progress("load", min(time.time() - t1, expected * 0.95), expected, "")
-            if "err" in box:
-                raise box["err"]
-            self.model = box["model"]
+            self.model = shared_model(self.key, lambda: cls.from_pretrained(path, **kw).eval(), progress, expected)
+            self.stats["shared"] = shared
             self.tok = AutoTokenizer.from_pretrained(path)
             if self.tok.pad_token_id is None:
                 self.tok.pad_token = self.tok.eos_token
@@ -1876,6 +1925,8 @@ def _(
             return self
 
         def unload(self):
+            if getattr(self, "key", None):
+                release_model(self.key)
             self.units, self.layers, self.model = {}, [], None
             gc.collect()
             try:
@@ -1915,6 +1966,7 @@ def _(
 
                 return hook
 
+            registry().gen_lock.acquire()
             hooks = [layer.register_forward_hook(make_hook(i)) for i, layer in enumerate(self.layers)]
             old_side = self.tok.padding_side
             self.tok.padding_side = "right"
@@ -1936,6 +1988,7 @@ def _(
                 self.tok.padding_side = old_side
                 for h in hooks:
                     h.remove()
+                registry().gen_lock.release()
             if self.hidden == 0 and out is not None:
                 self.hidden = int(out.shape[-1])
             return out
@@ -2045,7 +2098,7 @@ def _(
                 kw.update(temperature=float(temperature), top_p=float(top_p), top_k=50)
             t0 = time.time()
             interrupted = False
-            with self.steer(deltas or {}, keep_scale):
+            with registry().gen_lock, self.steer(deltas or {}, keep_scale):
                 try:
                     with torch.no_grad():
                         out = self.model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), **kw)
@@ -2074,7 +2127,7 @@ def _(
             p = self.encode(prompt)[0].tolist()
             full = torch.tensor([p + list(gen_ids)], device=self.device)
             k = len(gen_ids)
-            with torch.no_grad():
+            with registry().gen_lock, torch.no_grad():
                 try:
                     logits = self.model(input_ids=full, use_cache=False, logits_to_keep=k + 1).logits
                 except TypeError:
@@ -2200,6 +2253,7 @@ def _(
         def free_text(self, system, user, max_new=500, temperature=0.6):
             return self.generate(self.chat(system, user), n_sent=None)["text"]
     return (
+        GPU_FULL_HELP,
         MOCK_CORPUS,
         MOCK_PROPOSALS,
         MODEL_FILES,
@@ -2211,6 +2265,9 @@ def _(
         find_decoder_layers,
         hf_root,
         output_hidden,
+        registry,
+        release_model,
+        shared_model,
     )
 
 

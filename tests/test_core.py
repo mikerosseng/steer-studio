@@ -321,3 +321,37 @@ def test_start_progress_tracker():
     assert cached.frac["download"] == 1.0 and cached.step_number() == 2
     html_out = G["progress_view"](sp).value
     assert "Step 4 of 4" in html_out and "✓ Downloading the model" in html_out
+
+
+def test_shared_model_loads_once_for_many_sessions():
+    import sys
+    import threading as th
+    import time as tm
+
+    sys.modules.pop("_steer_studio_shared", None)
+    calls, results = [], []
+
+    def factory():
+        calls.append(1)
+        tm.sleep(0.3)
+        return object()
+
+    seen = []
+    workers = [th.Thread(target=lambda: results.append(G["shared_model"](("m", "bf16"), factory, lambda *a: seen.append(a), 1.0))) for _ in range(3)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    assert len(calls) == 1 and len(results) == 3 and len({id(r) for r in results}) == 1
+    assert seen and seen[0][0] == "load"
+    assert G["shared_model"](("m", "bf16"), factory) is results[0] and len(calls) == 1  # later sessions reuse it
+    G["release_model"](("m", "bf16"))
+    assert ("m", "bf16") not in G["registry"]().models
+
+    def broken():
+        raise RuntimeError("CUDA out of memory")
+
+    with pytest.raises(RuntimeError):
+        G["shared_model"](("x", "bf16"), broken)
+    assert ("x", "bf16") not in G["registry"]().models  # a failed load does not block the next try
+    assert "Shutdown notebook" in G["GPU_FULL_HELP"].format(free=0.05, need=55.6)
