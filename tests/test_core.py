@@ -355,3 +355,36 @@ def test_shared_model_loads_once_for_many_sessions():
         G["shared_model"](("x", "bf16"), broken)
     assert ("x", "bf16") not in G["registry"]().models  # a failed load does not block the next try
     assert "Shutdown notebook" in G["GPU_FULL_HELP"].format(free=0.05, need=55.6)
+
+
+def test_wrap_rows_and_labels():
+    story = [G["make_entry"]("One two three four five six seven.", "model"), G["make_entry"]("\n\nEight nine.", "you")]
+    rows = G["wrap_rows"](story, width=12, live=" ten")
+    flat = ["".join(t for _k, t in r) for r in rows]
+    assert flat == ["One two", "three four", "five six", "seven.", "", "Eight nine.", "ten"]
+    assert all(len(x) <= 12 for x in flat)
+    assert rows[-1] == [("live", "ten")] and rows[5] == [(2, "Eight nine.")]
+    spec = G["builtin_dials"]()[1]  # tension calm/tense
+    assert G["reading_label"](spec, -0.85) == ("tension: very calm", 85)
+    assert G["reading_label"](spec, 0.3) == ("tension: slightly tense", 30)
+    assert G["reading_label"](spec, 1.4)[1] == 99
+
+
+def test_spaceship_view_notes_gutter_and_cut():
+    bank = G["builtin_dials"]()
+    e1 = G["make_entry"]("Run.", "model", "real", {"tension": 2.0}, 1.5, {"on": True})
+    e2 = G["make_entry"](" They waited.", "model", "real", {"tension": 2.0}, 1.5, {"on": True})
+    e3 = G["make_entry"](" Snow fell softly on the sleeping village, and all was well.", "model", "off", {}, None, {"on": True})
+    e1["press"] = e2["press"] = 1
+    e3["press"] = 2
+    e1["read"], e2["read"] = {"tension": 0.9, "pace": 0.6, "mood": 0.1}, {"tension": 0.7, "pace": 0.2}
+    e3["read"] = {"tension": -0.8, "darkness": -0.6}
+    notes = G["passage_notes"]([e1, e2, e3], bank)
+    assert notes[1] == [("tension: very tense", 80), ("pace: fast", 40)]
+    assert notes[3][0] == ("tension: very calm", 80)
+    html_out = G["spaceship_view"]([e1, e2, e3], None, bank, cut=2).value
+    assert "sp-cut" in html_out and "sp-future" in html_out and "very tense" in html_out and "very calm" in html_out
+    assert "<b>■■■■■■■■</b>" in html_out  # full gutter bar for the strongly steered lines
+    live_out = G["spaceship_view"]([e1], None, bank, live=" And then").value
+    assert "sp-live" in live_out and "sp-cursor" in live_out
+    assert "Your story appears here" in G["spaceship_view"]([], None, bank).value

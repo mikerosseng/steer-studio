@@ -272,7 +272,7 @@ def test_time_knob_then_write_replaces_the_future(nb):
     first = [e["text"] for e in nb.state("story")]
     nb.set("knob", 1)
     pane = text_of(nb.outputs[nb.cell_reading("write_btn", "write_passage")])
-    assert "ss-future" in pane and "will be replaced" in pane
+    assert ("sp-future" in pane or "ss-future" in pane) and "will be replaced" in pane
     nb.click("write_btn")
     story = nb.state("story")
     assert len(story) == 4 and story[0]["text"] == first[0]
@@ -305,3 +305,15 @@ def test_compare_keep_can_be_undone(nb):
     assert len(nb.state("story")) == 6
     nb.click("undo_btn")
     assert [e["text"] for e in nb.state("story")] == before
+
+
+def test_spaceship_view_shows_readings_after_write(nb):
+    nb.set("dial_ui", 1.5, key="tension")
+    nb.click("write_btn")
+    story = nb.state("story")
+    assert all("read" in e for e in story) and all(e["press"] == story[0]["press"] for e in story)
+    pane = text_of(nb.outputs[nb.cell_reading("write_btn", "write_passage")])
+    assert "sp-pane" in pane and "sp-note" in pane
+    nb.set("view_sw", False)
+    pane = text_of(nb.outputs[nb.cell_reading("write_btn", "write_passage")])
+    assert "ss-pane" in pane and "sp-pane" not in pane

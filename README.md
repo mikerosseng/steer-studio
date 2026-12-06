@@ -42,7 +42,7 @@ molab notebooks are public but unlisted. Anyone with the link to **your** copy c
 `tests/` runs the notebook's cells without marimo, torch or a GPU, through a small stand-in for marimo (`tests/fakemo`) and the practice engine:
 
 ```
-python -m pytest -q tests          # 54 tests: logic, steering math (numpy), full click-through
+python -m pytest -q tests          # 57 tests: logic, steering math (numpy), full click-through
 python tools/cellcheck.py steer_studio.py   # marimo rules: one definer per name, no cycles, signatures
 ```
 

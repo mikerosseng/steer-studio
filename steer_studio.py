@@ -332,6 +332,7 @@ def _(set_story, ui_make, user_entries):
         inline=True,
     )
     write_btn = ui_make(mo.ui.button, label="✍ Write", value=0, on_click=lambda v: v + 1, kind="success")
+    view_sw = ui_make(mo.ui.switch, value=True, label="🚀 Spaceship view")
     own_text = ui_make(mo.ui.text_area, value="", placeholder="…or type your own sentence(s) and press Add", full_width=True)
     add_btn = ui_make(
         mo.ui.button,
@@ -345,11 +346,11 @@ def _(set_story, ui_make, user_entries):
             mo.md("## 2 · Write"),
             premise,
             mode_radio,
-            mo.hstack([n_sent, temp_ui, write_btn], justify="start", align="center", wrap=True),
+            mo.hstack([n_sent, temp_ui, write_btn, view_sw], justify="start", align="center", wrap=True),
             mo.hstack([own_text, add_btn], widths=[5, 1], align="end"),
         ]
     )
-    return add_btn, mode_radio, n_sent, own_text, premise, temp_ui, write_btn
+    return (add_btn, mode_radio, n_sent, own_text, premise, temp_ui, view_sw, write_btn)
 
 
 @app.cell(hide_code=True)
@@ -367,9 +368,11 @@ def _(
     n_sent,
     new_click,
     premise,
+    read_sentences,
     set_note,
     set_redo,
     set_story,
+    spaceship_view,
     story_view,
     write_btn,
     write_passage,
@@ -377,7 +380,14 @@ def _(
     _engine = get_engine()
     _story = get_story()
     _cut = min(int(knob.value or 0), len(_story))
-    _base = story_view(_story, _engine, status=get_note(), numbers=cfg["numbers"], cut=_cut)
+    _bank = get_bank()
+
+    def _pane(story, live="", status=""):
+        if cfg["spaceship"]:
+            return spaceship_view(story, _engine, _bank, live=live, status=status, cut=min(_cut, len(story)))
+        return story_view(story, _engine, live=live, status=status, numbers=cfg["numbers"], cut=min(_cut, len(story)))
+
+    _base = _pane(_story, status=get_note())
     mo.stop(not new_click(write_btn, "write", clicks), _base)
     mo.stop(
         _engine is None,
@@ -387,17 +397,23 @@ def _(
     _kept = _story[:_cut]
 
     def _live(text, status=""):
-        mo.output.replace(story_view(_kept, _engine, live=text, status=status or "writing…", numbers=cfg["numbers"]))
+        mo.output.replace(_pane(_kept, live=text, status=status or "writing…"))
 
     try:
         _r = write_passage(_engine, _kept, premise.value, get_bank(), get_vals(), cfg, mode_radio.value, int(n_sent.value), on_live=_live)
     except Exception as _e:
         mo.stop(True, mo.vstack([error_view("Writing failed", _e), _base]))
     _new = _kept + _r["entries"]
+    try:  # the dials also read each new sentence (shown as margin notes)
+        for _e, _rd in zip(_r["entries"], read_sentences(_engine, _new, premise.value, _bank, cfg, start=len(_kept))):
+            _e["read"] = _rd
+    except Exception:
+        pass
     set_story(_new)
     set_redo(list(_story))
     set_note(_r["summary"])
-    story_view(_new, _engine, status=_r["summary"], numbers=cfg["numbers"])
+    _cut = len(_new)
+    _pane(_new, status=_r["summary"])
     return
 
 
@@ -997,7 +1013,20 @@ def _(ui_make):
 
 
 @app.cell(hide_code=True)
-def _(band_ui, cap_ui, gain_ui, guard_thr, guard_ui, keep_ui, numbers_ui, push_ui, seed_ui, temp_ui, top_p_ui):
+def _(
+    band_ui,
+    cap_ui,
+    gain_ui,
+    guard_thr,
+    guard_ui,
+    keep_ui,
+    numbers_ui,
+    push_ui,
+    seed_ui,
+    temp_ui,
+    top_p_ui,
+    view_sw,
+):
     cfg = {
         "gain": float(gain_ui.value),
         "guard": bool(guard_ui.value),
@@ -1011,6 +1040,7 @@ def _(band_ui, cap_ui, gain_ui, guard_thr, guard_ui, keep_ui, numbers_ui, push_u
         "seed": int(seed_ui.value or 0),
         "numbers": bool(numbers_ui.value),
         "temperature": float(temp_ui.value),
+        "spaceship": bool(view_sw.value),
     }
     return (cfg,)
 
@@ -1505,6 +1535,53 @@ def _():
         res["presets"] = {str(k): {str(a): float(b) for a, b in v.items()} for k, v in res["presets"].items()}
         return res
 
+    def wrap_rows(story, width=64, live=""):
+        """Lay the story out in fixed-width lines; each line is a list of (sentence number or 'live', text)."""
+        rows, cur, n = [], [], 0
+        pieces = [(i, e["text"]) for i, e in enumerate(story, 1)] + ([("live", live)] if live else [])
+        for key, text in pieces:
+            for tok in re.findall(r"\n|[^\S\n]+|\S+", text):
+                if tok == "\n":
+                    rows.append(cur)
+                    cur, n = [], 0
+                elif tok.isspace():
+                    if n:
+                        cur.append((key, " "))
+                        n += 1
+                else:
+                    if n and n + len(tok) > width:
+                        if cur and cur[-1][1] == " ":
+                            cur.pop()
+                        rows.append(cur)
+                        cur, n = [], 0
+                    cur.append((key, tok))
+                    n += len(tok)
+        if cur:
+            rows.append(cur)
+        while rows and not rows[0]:
+            rows.pop(0)
+        merged = []
+        for row in rows:
+            out = []
+            for key, t in row:
+                if out and out[-1][0] == key:
+                    out[-1] = (key, out[-1][1] + t)
+                else:
+                    out.append((key, t))
+            merged.append(out)
+        return merged
+
+    def reading_label(spec, score):
+        a = abs(float(score))
+        word = spec["right"] if score > 0 else spec["left"]
+        q = "slightly " if a < 0.35 else ("" if a < 0.7 else "very ")
+        return f"{spec['name']}: {q}{word}", min(99, int(round(a * 100)))
+
+    def entry_strength(e):
+        if e.get("by") != "model" or e.get("mode") not in ("real", "both") or not e.get("vals"):
+            return 0.0
+        return min(1.0, sum(abs(v) for v in e["vals"].values()) * float(e.get("gain") or 1.0) / 3.0)
+
     def new_score():
         return {"pairs": {}}
 
@@ -1535,6 +1612,7 @@ def _():
         clean_spec,
         clean_word,
         contrast_prompts,
+        entry_strength,
         entry_summary,
         export_dials_json,
         export_presets_json,
@@ -1554,6 +1632,7 @@ def _():
         parse_proposals,
         passage_prefixes,
         passages_spec,
+        reading_label,
         score_update,
         sentence_ends,
         short,
@@ -1566,6 +1645,7 @@ def _():
         user_entries,
         user_message,
         words_spec,
+        wrap_rows,
     )
 
 
@@ -1865,6 +1945,8 @@ def _(
             self.eos_ids = []
             self.pad_id = None
             self.key = None
+            self.half = {}
+            self.neutral = None
 
         # ---------- loading
         def load(self, progress=None):
@@ -1995,8 +2077,10 @@ def _(
 
         def calibrate_norms(self):
             texts = [self.chat(WRITER_SYSTEM, user_message("", ""), f) for f in fragments()]
-            norms = self._capture(texts).norm(dim=-1).mean(0)
+            x = self._capture(texts)
+            norms = x.norm(dim=-1).mean(0)
             self.norm_ref = {i: float(norms[i]) for i in range(self.n_layers)}
+            self.neutral = x.mean(0)  # [layers, hidden]: the centre for readings
 
         def build_dial(self, spec, progress=None):
             name = spec["name"]
@@ -2013,6 +2097,7 @@ def _(
             unit = diff / size[:, None]
             self.units[name] = {i: unit[i].to(self.device) for i in range(self.n_layers)}
             self.sep[name] = {i: float(size[i]) / max(self.norm_ref.get(i, 1.0), 1e-6) for i in range(self.n_layers)}
+            self.half[name] = {i: float(size[i]) / 2.0 for i in range(self.n_layers)}
             mid = self.n_layers // 2
             return {"sep": round(self.sep[name][mid], 3), "layer": mid}
 
@@ -2139,6 +2224,45 @@ def _(
             r = self.generate(self.chat(system, user, ""), {}, True, n_sent=None, temperature=temperature, top_p=0.9, max_new=max_new)
             return r["text"]
 
+        def readout(self, prompt, char_ends, names, layer, texts=None):
+            """Per sentence: (activation at its last token − neutral centre) · dial direction, in half-ranges (±1 ≈ the dial's own poles)."""
+            import bisect
+
+            import torch
+
+            enc = self.tok(prompt, return_tensors="pt", add_special_tokens=False, return_offsets_mapping=True)
+            starts = [a for a, _b in enc["offset_mapping"][0].tolist()]
+            idx = [max(0, bisect.bisect_left(starts, end) - 1) for end in char_ends]
+            ids = enc["input_ids"].to(self.device)
+            got = {}
+
+            def hook(_m, _i, out):
+                got["h"] = output_hidden(out)[0, idx].float()
+
+            with registry().gen_lock:
+                handle = self.layers[layer].register_forward_hook(hook)
+                try:
+                    with torch.no_grad():
+                        try:
+                            self.model(input_ids=ids, use_cache=False, logits_to_keep=1)
+                        except TypeError:
+                            self.model(input_ids=ids, use_cache=False)
+                finally:
+                    handle.remove()
+            h = got["h"]
+            centre = self.neutral[layer].to(h.device) if self.neutral is not None else None
+            out = [{} for _ in idx]
+            for name in names:
+                if name not in self.units or name not in self.half:
+                    continue
+                u = self.units[name][layer].to(h.device)
+                c = float(centre @ u) if centre is not None else 0.0
+                half = max(self.half[name][layer], 1e-6)
+                vals = ((h @ u) - c) / half
+                for k, v in enumerate(vals.tolist()):
+                    out[k][name] = round(max(-1.5, min(1.5, v)), 3)
+            return out
+
     MOCK_CORPUS = [
         ("The lamp flickered once, then held its small yellow light.", {"tension": 0.3, "vividness": 0.5}),
         ("Somewhere below, a door slammed, and nobody breathed.", {"tension": 1, "darkness": 0.5, "pace": 0.4}),
@@ -2250,6 +2374,10 @@ def _(
         def nll(self, prompt, gen_ids):
             return 0.7 + 0.6 * self._last_strength**2  # roughly the 27B: 0.66 plain, ~2.5 at strength 2
 
+        def readout(self, prompt, char_ends, names, layer, texts=None):
+            tags = {t: w for t, w in MOCK_CORPUS}
+            return [{n: float(tags.get((t or "").strip(), {}).get(n, 0.0)) for n in names} for t in (texts or [""] * len(char_ends))]
+
         def free_text(self, system, user, max_new=500, temperature=0.6):
             return self.generate(self.chat(system, user), n_sent=None)["text"]
     return (
@@ -2280,6 +2408,7 @@ def _(
     SteerEngine,
     WRITER_SYSTEM,
     compose_deltas,
+    entry_strength,
     entry_summary,
     guard_verdict,
     join_continuation,
@@ -2287,10 +2416,12 @@ def _(
     make_entry,
     nonzero,
     parse_proposals,
+    reading_label,
     split_complete,
     story_text,
     style_instruction,
     user_message,
+    wrap_rows,
 ):
     STORY_CSS = """<style>
     .ss-pane{font-family:Georgia,'Times New Roman',serif;font-size:1.1rem;line-height:1.7;padding:1rem 1.2rem;border:1px solid rgba(127,127,127,.35);border-radius:10px;min-height:8rem;white-space:pre-wrap}
@@ -2329,6 +2460,131 @@ def _(
             meta.append(status)
         parts.append(f'<div class="ss-meta">{html.escape(" · ".join(meta))}</div>')
         return mo.Html("".join(parts))
+
+    SPACE_CSS = """<style>
+    .sp-pane{background:#0b0b0d;color:#d6d6d6;font-family:'JetBrains Mono','Fira Code',ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.6;padding:18px 12px;border-radius:10px;overflow-x:auto;min-height:9rem}
+    .sp-row{display:grid;grid-template-columns:3ch 9ch 65ch minmax(18ch,1fr);column-gap:12px;white-space:pre;min-height:1.6em}
+    .sp-num{color:#4d4d4d;text-align:right}
+    .sp-bar{color:#2c2c2c;letter-spacing:-1px}.sp-bar b{color:#8a8a8a;font-weight:normal}
+    .sp-future{opacity:.22}.sp-live{background:rgba(255,255,255,.09)}.sp-you{color:#8fb4ff}
+    .sp-last{text-decoration:underline;text-decoration-color:#6b6b6b;text-underline-offset:3px}
+    .sp-note{color:#bdbdbd;font-size:11.5px;white-space:nowrap}.sp-dot{color:#e5533d}.sp-pct{color:#e5533d}
+    .sp-cut{border-top:1px solid #e5533d;margin:3px 0 3px 25ch}
+    .sp-cursor{color:#e5533d;animation:ssblink 1s step-end infinite}@keyframes ssblink{50%{opacity:0}}
+    .sp-empty{color:#5d5d5d;font-style:italic;white-space:normal}
+    .sp-meta{color:#5d5d5d;font-size:11px;margin-top:10px;white-space:normal}
+    </style>"""
+
+    def passage_notes(story, bank):
+        """Margin notes per passage: what the dials read in it (or, without readings, what was set)."""
+        by = {d["name"]: d for d in bank}
+        notes, i = {}, 0
+        while i < len(story):
+            j = i + 1
+            while j < len(story) and story[j].get("press") is not None and story[j].get("press") == story[i].get("press"):
+                j += 1
+            group = story[i:j]
+            reads = [e.get("read") for e in group if e.get("read")]
+            items = []
+            if reads:
+                avg = {k: sum(r.get(k, 0.0) for r in reads) / len(reads) for k in reads[0] if k in by}
+                for k, v in sorted(avg.items(), key=lambda kv: -abs(kv[1]))[:2]:
+                    if abs(v) >= 0.25:
+                        items.append(reading_label(by[k], v))
+            elif group[0].get("vals") and group[0].get("mode") != "off":
+                for k, v in sorted(group[0]["vals"].items(), key=lambda kv: -abs(kv[1]))[:2]:
+                    if k in by:
+                        items.append((f"{k}: set {v:+.2f}", None))
+            if items:
+                notes[i + 1] = items
+            i = j
+        return notes
+
+    def spaceship_view(story, engine=None, bank=(), live="", status="", cut=None, width=64):
+        cut = len(story) if cut is None else cut
+        rows = wrap_rows(story, width, live)
+        last_press = story[-1].get("press") if story else None
+        notes = passage_notes(story, list(bank))
+        first_row, last_row = {}, {}
+        for r, row in enumerate(rows):
+            for key, _t in row:
+                if isinstance(key, int):
+                    first_row.setdefault(key, r)
+                    last_row[key] = r
+        row_notes = {}
+        for sent, items in sorted(notes.items()):
+            r = first_row.get(sent, 0)
+            for item in items:
+                while r in row_notes:
+                    r += 1
+                row_notes[r] = item
+        cut_row = last_row.get(cut) if 0 < cut < len(story) else (-1 if cut == 0 and story else None)
+        html_rows = []
+        if cut_row == -1:
+            html_rows.append('<div class="sp-cut"></div>')
+        for r, row in enumerate(rows):
+            strength = max([entry_strength(story[k - 1]) for k, _t in row if isinstance(k, int)] or [0.0])
+            filled = int(round(strength * 8))
+            bar = "<b>" + "■" * filled + "</b>" + "■" * (8 - filled)
+            frags = []
+            for key, t in row:
+                cls = []
+                if key == "live":
+                    cls.append("sp-live")
+                else:
+                    e = story[key - 1]
+                    if key > cut:
+                        cls.append("sp-future")
+                    if e.get("by") == "you":
+                        cls.append("sp-you")
+                    if last_press is not None and e.get("press") == last_press and not live:
+                        cls.append("sp-last")
+                title = "" if key == "live" else f' title="{html.escape(entry_summary(key, story[key - 1]))}"'
+                frags.append(f'<span class="{" ".join(cls)}"{title}>{html.escape(t)}</span>')
+            if live and r == len(rows) - 1:
+                frags.append('<span class="sp-cursor">▌</span>')
+            note = ""
+            if r in row_notes:
+                label, pct = row_notes.pop(r)
+                note = f'<span class="sp-dot">●</span> {html.escape(label)}' + (f' <span class="sp-pct">{pct}%</span>' if pct is not None else "")
+            num = r + 1
+            html_rows.append(
+                f'<div class="sp-row"><span class="sp-num">{num if (num == 1 or num % 5 == 0) else ""}</span>'
+                f'<span class="sp-bar">{bar}</span><span>{"".join(frags)}</span><span class="sp-note">{note}</span></div>'
+            )
+            if cut_row is not None and r == cut_row:
+                html_rows.append('<div class="sp-cut"></div>')
+        for r in sorted(row_notes):
+            label, pct = row_notes[r]
+            note = f'<span class="sp-dot">●</span> {html.escape(label)}' + (f' <span class="sp-pct">{pct}%</span>' if pct is not None else "")
+            html_rows.append(f'<div class="sp-row"><span class="sp-num"></span><span class="sp-bar"></span><span></span><span class="sp-note">{note}</span></div>')
+        if not rows:
+            html_rows.append('<div class="sp-empty">Your story appears here. Type a premise, set the dials and press ✍ Write. The margin shows what the dials read in each passage.</div>')
+        words = len(re.findall(r"\w+", story_text(story)))
+        meta = [f"{len(story)} sentences · {words} words"]
+        if engine is not None:
+            meta.append(engine.model_id)
+        if cut < len(story):
+            meta.append(f"knob at {cut}: the faded part will be replaced when you write")
+        if status:
+            meta.append(status)
+        return mo.Html(SPACE_CSS + '<div class="sp-pane">' + "".join(html_rows) + f'<div class="sp-meta">{html.escape(" · ".join(meta))}</div></div>')
+
+    def read_sentences(engine, story, premise, bank, cfg, start=0):
+        """How strongly each sentence (from `start` on) leans along each dial, read from the model's own activations."""
+        if not story[start:] or not hasattr(engine, "readout"):
+            return []
+        text = story_text(story)
+        prompt = engine.chat(WRITER_SYSTEM, user_message(premise, "", started=True), text)
+        base = len(prompt) - len(text)
+        ends, pos = [], base
+        for e in story:
+            pos += len(e["text"])
+            ends.append(pos)
+        band = layer_band(engine.n_layers, cfg["band_lo"], cfg["band_hi"])
+        layer = band[len(band) // 2] if band else engine.n_layers // 2
+        names = [d["name"] for d in bank if d.get("kind") != "mix"]
+        return engine.readout(prompt, ends[start:], names, layer, texts=[e["text"] for e in story[start:]])
 
     def two_column_view(t1, x1, t2, x2, note="", live=None):
         def col(t, x, lv):
@@ -2516,6 +2772,9 @@ def _(
         }
         eff_gain = round(cfg["gain"] * chosen["mult"], 3) if use_steer else None
         entries = [make_entry(p, "model", mode, active if mode != "off" else {}, eff_gain, g) for p in chosen["pieces"]]
+        press = time.time_ns()
+        for e in entries:
+            e["press"] = press
         tps = res["tokens"] / max(res["seconds"], 1e-6)
         summary = f"{len(entries)} sentence(s) · {res['tokens']} tokens in {res['seconds']:.1f} s ({tps:.1f}/s) · {MODE_LABELS[mode]}"
         if guard:
@@ -2606,6 +2865,7 @@ def _(
         lines = [f"* **{label}**: you kept A in {w} of {r} blind rounds" for label, (w, r) in sc["pairs"].items()]
         return mo.md("**Blind tally** (A = the left-hand choice when you started the round)\n" + "\n".join(lines))
     return (
+        SPACE_CSS,
         STORY_CSS,
         StartProgress,
         calibrate_dial,
@@ -2614,9 +2874,12 @@ def _(
         engine_status,
         error_view,
         load_engine,
+        passage_notes,
         progress_view,
         propose_dials,
+        read_sentences,
         score_view,
+        spaceship_view,
         story_view,
         two_column_view,
         write_passage,
