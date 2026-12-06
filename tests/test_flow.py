@@ -51,16 +51,15 @@ def test_write_stream_pin_preset_rewind_undo(nb):
     story = nb.state("story")
     assert len(story) == 6 and story[3]["mode"] == "instruction"
 
-    keys = list(nb.el("rewind_dd").options)
-    assert len(keys) == 6
-    nb.set("rewind_dd", keys[2])
+    assert nb.el("knob").value == 6 and nb.el("knob").stop == 6
+    nb.set("knob", 3)
     nb.click("rewind_btn")
-    assert len(nb.state("story")) == 3 and len(nb.state("redo")) == 3
+    assert len(nb.state("story")) == 3 and len(nb.state("redo")) == 6
     vals = nb.state("vals")
     assert vals["tension"] == 1.0 and vals["tone"] == 0.0  # restored to sentence 3's dials (tension pinned)
-    assert len(nb.el("rewind_dd").options) == 3  # dropdown refreshed
+    assert nb.el("knob").value == 3 and nb.el("knob").stop == 3  # knob rebuilt for the shorter story
     nb.click("undo_btn")
-    assert len(nb.state("story")) == 6 and nb.state("redo") == []
+    assert len(nb.state("story")) == 6 and len(nb.state("redo")) == 3
 
     nb.click("reset_btn")
     vals = nb.state("vals")
@@ -266,3 +265,43 @@ def test_start_twice_keeps_the_loaded_model(nb):
     nb.click("load_btn")
     assert nb.state("engine") is eng
     assert "Already loaded" in text_of(nb.outputs[nb.cell_reading("load_btn", "load_engine")])
+
+
+def test_time_knob_then_write_replaces_the_future(nb):
+    nb.click("write_btn")
+    first = [e["text"] for e in nb.state("story")]
+    nb.set("knob", 1)
+    pane = text_of(nb.outputs[nb.cell_reading("write_btn", "write_passage")])
+    assert "ss-future" in pane and "will be replaced" in pane
+    nb.click("write_btn")
+    story = nb.state("story")
+    assert len(story) == 4 and story[0]["text"] == first[0]
+    assert [e["text"] for e in nb.state("redo")] == first
+    nb.click("undo_btn")
+    assert [e["text"] for e in nb.state("story")] == first
+
+
+def test_autostart_loads_once():
+    n = Notebook()
+    n.G["MockEngine"].__init__.__defaults__ = (0,)
+    assert n.state("engine") is None  # no GPU in tests: switch starts off
+    n.set("model_dd", list(n.el("model_dd").options)[-1])  # practice
+    n.set("auto_sw", True)
+    eng = n.state("engine")
+    assert eng is not None and eng.kind == "mock"
+    out = text_of(n.outputs[n.cell_reading("load_btn", "load_engine")])
+    assert "is ready" in out
+    n.set("auto_sw", False)
+    n.set("auto_sw", True)
+    assert n.state("engine") is eng  # fired once per session only
+
+
+def test_compare_keep_can_be_undone(nb):
+    nb.click("write_btn")
+    before = [e["text"] for e in nb.state("story")]
+    nb.set("blind_sw", False)
+    nb.click("cmp_btn")
+    nb.click("keep1_btn")
+    assert len(nb.state("story")) == 6
+    nb.click("undo_btn")
+    assert [e["text"] for e in nb.state("story")] == before

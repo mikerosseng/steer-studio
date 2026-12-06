@@ -46,9 +46,9 @@ def _():
 
     **Write a story with a strong open model while you steer *how* it writes, by pushing on the model's own activations instead of only asking it.**
 
-    1. **GPU (first time in your copy):** click the specs button at the top of the notebook (it shows *4 CPU · 32 GiB*) → under *GPU* pick **RTX Pro 6000 (Blackwell)** → **Apply and restart**, then run all cells (▶ at the bottom right).
-    2. Press **▶ Start model** below. In a new session it downloads the model (about 2 minutes for the 27B) and loads it (under a minute); if it is already loaded, it just says so.
-    3. Type a premise, set the dials in the **left sidebar**, press **✍ Write**. Move dials between presses, rewind from any sentence, compare steered and plain writing in a blind test.
+    **Every time:** open your app link (Share → App). The model starts by itself; when the bar below is full (about 3 minutes for the 27B), type a premise, set the dials in the **left sidebar** and press **✍ Write**. Drag the **⏱ time knob** under the story back to un-write the future and write a new one.
+
+    **First time only, in a new copy:** click the specs button at the top (*4 CPU · 32 GiB*) → *GPU* → **RTX Pro 6000 (Blackwell)** → **Apply and restart**, then press ▶ at the bottom right once.
 
     *Tip:* press `Ctrl + .` for the app view, which hides the code. *Privacy:* molab notebooks are public but unlisted, and anyone with **your** notebook's link can see its last outputs, so don't pass your own link around if the story is private.
     """)
@@ -90,21 +90,25 @@ def _(MODEL_CHOICES, env, ui_make):
     model_dd = ui_make(mo.ui.dropdown, options=MODEL_CHOICES, value=_default, label="Model")
     other_model = ui_make(mo.ui.text, value="", placeholder="optional: any other Hugging Face model id", label="or")
     load_btn = ui_make(mo.ui.button, label="▶ Start model", value=0, on_click=lambda v: v + 1, kind="success")
+    auto_sw = ui_make(mo.ui.switch, value=bool(env["gpu"] and env["cuda_ok"]), label="start automatically when opened")
     mo.vstack(
         [
             mo.md("## 1 · Model"),
             mo.hstack([model_dd, other_model, load_btn], justify="start", align="end", wrap=True),
+            auto_sw,
         ]
     )
-    return load_btn, model_dd, other_model
+    return auto_sw, load_btn, model_dd, other_model
 
 
 @app.cell(hide_code=True)
 def _(
+    StartProgress,
     clicks,
     engine_status,
     env,
     error_view,
+    get_auto,
     get_bank,
     get_engine,
     load_btn,
@@ -115,7 +119,10 @@ def _(
     progress_view,
     set_engine,
 ):
-    mo.stop(not new_click(load_btn, "load", clicks), engine_status(get_engine()))
+    _clicked = new_click(load_btn, "load", clicks)
+    _auto = get_auto() > clicks.get("auto_seen", 0)
+    clicks["auto_seen"] = get_auto()
+    mo.stop(not (_clicked or _auto), engine_status(get_engine()))
     _choice = (other_model.value or "").strip() or model_dd.value
     _old = get_engine()
     mo.stop(
@@ -126,8 +133,11 @@ def _(
         set_engine(None)
         _old.unload()
 
+    _tracker = StartProgress()
+
     def _progress(stage, done, total, note=""):
-        mo.output.replace(progress_view(stage, done, total, note))
+        _tracker.update(stage, done, total, note)
+        mo.output.replace(progress_view(_tracker))
 
     try:
         _engine = load_engine(_choice, get_bank(), _progress, env)
@@ -341,6 +351,7 @@ def _(
     get_note,
     get_story,
     get_vals,
+    knob,
     mode_radio,
     n_sent,
     new_click,
@@ -354,36 +365,46 @@ def _(
 ):
     _engine = get_engine()
     _story = get_story()
-    _base = story_view(_story, _engine, status=get_note(), numbers=cfg["numbers"])
+    _cut = min(int(knob.value or 0), len(_story))
+    _base = story_view(_story, _engine, status=get_note(), numbers=cfg["numbers"], cut=_cut)
     mo.stop(not new_click(write_btn, "write", clicks), _base)
     mo.stop(
         _engine is None,
         mo.vstack([mo.callout(mo.md("Load a model first (or choose **Practice mode**)."), kind="warn"), _base]),
     )
 
+    _kept = _story[:_cut]
+
     def _live(text, status=""):
-        mo.output.replace(story_view(_story, _engine, live=text, status=status or "writing…", numbers=cfg["numbers"]))
+        mo.output.replace(story_view(_kept, _engine, live=text, status=status or "writing…", numbers=cfg["numbers"]))
 
     try:
-        _r = write_passage(_engine, _story, premise.value, get_bank(), get_vals(), cfg, mode_radio.value, int(n_sent.value), on_live=_live)
+        _r = write_passage(_engine, _kept, premise.value, get_bank(), get_vals(), cfg, mode_radio.value, int(n_sent.value), on_live=_live)
     except Exception as _e:
         mo.stop(True, mo.vstack([error_view("Writing failed", _e), _base]))
-    _new = _story + _r["entries"]
+    _new = _kept + _r["entries"]
     set_story(_new)
-    set_redo([])
+    set_redo(list(_story))
     set_note(_r["summary"])
     story_view(_new, _engine, status=_r["summary"], numbers=cfg["numbers"])
     return
 
 
 @app.cell(hide_code=True)
-def _(get_story, short, ui_make):
+def _(get_story, ui_make):
     _story = get_story()
-    _opts = {f"#{k} · {short(e['text'], 48)}": k for k, e in enumerate(_story, 1)}
-    _keys = list(_opts)
-    rewind_dd = ui_make(mo.ui.dropdown, options=_opts, value=_keys[-1] if _keys else None, label="Rewind: keep up to sentence")
-    restore_cb = ui_make(mo.ui.checkbox, value=True, label="also restore that sentence's dials")
-    return restore_cb, rewind_dd
+    knob = ui_make(
+        mo.ui.slider,
+        start=0,
+        stop=max(len(_story), 1),
+        step=1,
+        value=len(_story),
+        label="⏱ **Time knob**: drag back to un-write the future (it fades), then ✍ Write a new one",
+        show_value=True,
+        full_width=True,
+    )
+    restore_cb = ui_make(mo.ui.checkbox, value=True, label="when cutting, restore the dials used there")
+    return (knob, restore_cb)
 
 
 @app.cell(hide_code=True)
@@ -393,31 +414,32 @@ def _(
     get_pins,
     get_redo,
     get_story,
+    knob,
     restore_cb,
-    rewind_dd,
     set_redo,
     set_story,
     set_vals,
     ui_make,
 ):
     def _rewind(_v):
-        _k = rewind_dd.value
+        _k = int(knob.value or 0)
         _s = get_story()
-        if not _k or _k >= len(_s):
+        if _k >= len(_s):
             return
-        _kept, _removed = _s[:_k], _s[_k:]
-        set_redo(_removed)
+        _kept = _s[:_k]
+        set_redo(list(_s))
         set_story(_kept)
-        _last = _kept[-1]
-        if restore_cb.value and _last.get("by") == "model":
+        _last = _kept[-1] if _kept else None
+        if restore_cb.value and _last and _last.get("by") == "model":
             _names = [d["name"] for d in get_bank()]
             set_vals(functools.partial(apply_preset, pins=get_pins(), preset=_last.get("vals") or {}, names=_names))
 
     def _undo(_v):
         _r = get_redo()
         if _r:
-            set_story(lambda s: s + _r)
-            set_redo([])
+            _now = get_story()
+            set_story(list(_r))
+            set_redo(list(_now))
 
     def _clear(_v):
         _s = get_story()
@@ -425,11 +447,11 @@ def _(
             set_redo(_s)
             set_story([])
 
-    rewind_btn = ui_make(mo.ui.button, label="⏪ Rewind", value=0, on_click=lambda v: v + 1, on_change=_rewind)
-    undo_btn = ui_make(mo.ui.button, label="↩ Undo rewind", value=0, on_click=lambda v: v + 1, on_change=_undo)
+    rewind_btn = ui_make(mo.ui.button, label="✂ Cut here", value=0, on_click=lambda v: v + 1, on_change=_rewind)
+    undo_btn = ui_make(mo.ui.button, label="↩ Undo last change", value=0, on_click=lambda v: v + 1, on_change=_undo)
     clear_btn = ui_make(mo.ui.button, label="🗑 New story", value=0, on_click=lambda v: v + 1, on_change=_clear, kind="danger")
-    mo.hstack([rewind_dd, restore_cb, rewind_btn, undo_btn, clear_btn], justify="start", align="end", wrap=True)
-    return clear_btn, rewind_btn, undo_btn
+    mo.vstack([knob, mo.hstack([restore_cb, rewind_btn, undo_btn, clear_btn], justify="start", align="center", wrap=True)])
+    return (clear_btn, rewind_btn, undo_btn)
 
 
 @app.cell(hide_code=True)
@@ -534,8 +556,8 @@ def _(get_cands, get_story, new_score, score_update, set_cands, set_redo, set_sc
         _key = _order[which - 1] if which in (1, 2) else None
         if _key:
             _chosen = _c[_key]
+            set_redo(list(get_story()))
             set_story(lambda s: s + _chosen)
-            set_redo([])
             if _c["blind"]:
                 set_score(functools.partial(score_update, cands=_c, chosen_key=_key))
         set_cands({**_c, "picked": which})
@@ -983,6 +1005,15 @@ def _(band_ui, cap_ui, gain_ui, guard_thr, guard_ui, keep_ui, numbers_ui, push_u
 
 
 @app.cell(hide_code=True)
+def _(auto_sw, clicks, get_engine, set_auto):
+    # Start the model by itself once per session when the switch is on (after everything else has run).
+    if auto_sw.value and get_engine() is None and not clicks.get("auto_fired"):
+        clicks["auto_fired"] = True
+        set_auto(lambda n: n + 1)
+    return
+
+
+@app.cell(hide_code=True)
 def _():
     mo.md(r"""
     ---
@@ -1026,10 +1057,10 @@ def _():
         return round(round(v / step) * step, 2)
 
     MODEL_CHOICES = {
-        "Qwen3.5-27B · best (≈55 GB download)": "Qwen/Qwen3.5-27B",
-        "Qwen3.5-27B FP8 · half the download (≈30 GB)": "Qwen/Qwen3.5-27B-FP8",
-        "Qwen3.5-9B · faster (≈19 GB)": "Qwen/Qwen3.5-9B",
-        "Qwen3.5-4B · quick test (≈9 GB)": "Qwen/Qwen3.5-4B",
+        "Qwen3.5-27B · best writing · ready in about 3 min": "Qwen/Qwen3.5-27B",
+        "Qwen3.5-9B · faster writing · ready in about 1 min": "Qwen/Qwen3.5-9B",
+        "Qwen3.5-4B · quickest, simpler writing · under 1 min": "Qwen/Qwen3.5-4B",
+        "Qwen3.5-27B FP8 · smaller download (not tested yet)": "Qwen/Qwen3.5-27B-FP8",
         "Practice mode · no model, canned text (no GPU needed)": "practice",
     }
     MODE_LABELS = {"real": "real steering", "instruction": "instruction only", "both": "steering + instruction", "off": "plain model"}
@@ -1651,7 +1682,7 @@ def _(
     def fetch_model(repo, on_progress=None):
         """Download a model into the Hugging Face cache, reporting bytes as they arrive."""
         if os.path.isdir(repo):
-            return repo
+            return repo, dir_size(repo)
         from huggingface_hub import HfApi, snapshot_download
 
         total = 0
@@ -1689,7 +1720,7 @@ def _(
                 on_progress(min(done, total) if total else done, total, time.time() - t0)
         if "err" in box:
             raise box["err"]
-        return box["path"]
+        return box["path"], total
 
     def environment_report():
         env = {"gpu": None, "gpu_mem_gb": 0.0, "cc": None, "torch": None, "cuda_ok": False, "transformers": None, "qwen35": False, "disk_free_gb": None, "notes": []}
@@ -1784,10 +1815,19 @@ def _(
                     note = f"{done / 1e9:.1f} of {total / 1e9:.1f} GB · {rate:.0f} MB/s" if total else f"{done / 1e9:.1f} GB · {rate:.0f} MB/s"
                     progress("download", done, total, note)
 
-            path = fetch_model(self.model_id, dl)
-            self.stats["download_s"] = round(time.time() - t0, 1)
             if progress:
-                progress("load", 0, 0, "putting the weights on the GPU (1–3 minutes for the 27B)")
+                progress("download", 0, 0, "checking the model files")
+            path, size = fetch_model(self.model_id, dl)
+            self.stats["download_s"] = round(time.time() - t0, 1)
+            self.stats["model_gb"] = round(size / 1e9, 1)
+            if progress and size:
+                progress("plan", size, 0)
+            free, _total = torch.cuda.mem_get_info()
+            if size and free < size * 1.05:
+                raise RuntimeError(
+                    f"The GPU has only {free / 1e9:.0f} GB free and this model needs about {size / 1e9:.0f} GB. "
+                    "Another session of this notebook may still hold a model: close its tab and wait a minute, or pick a smaller model."
+                )
             t1 = time.time()
             cfg = AutoConfig.from_pretrained(path)
             arch = (getattr(cfg, "architectures", None) or [None])[0]
@@ -1796,7 +1836,24 @@ def _(
                 cls = transformers.AutoModelForCausalLM
             ver = tuple(int(x) for x in re.findall(r"\d+", transformers.__version__)[:2])
             kw = {"device_map": "cuda", ("dtype" if ver >= (4, 56) else "torch_dtype"): torch.bfloat16}
-            self.model = cls.from_pretrained(path, **kw).eval()
+            box = {}
+
+            def run():
+                try:
+                    box["model"] = cls.from_pretrained(path, **kw).eval()
+                except BaseException as e:  # reported in the main thread
+                    box["err"] = e
+
+            th = threading.Thread(target=run, daemon=True)
+            th.start()
+            expected = max(5.0, size / 2e9) if size else 30.0
+            while th.is_alive():
+                th.join(1.0)
+                if progress:
+                    progress("load", min(time.time() - t1, expected * 0.95), expected, "")
+            if "err" in box:
+                raise box["err"]
+            self.model = box["model"]
             self.tok = AutoTokenizer.from_pretrained(path)
             if self.tok.pad_token_id is None:
                 self.tok.pad_token = self.tok.eos_token
@@ -2188,14 +2245,17 @@ def _(
     @keyframes ssblink{50%{opacity:0}}
     .ss-meta{font-family:system-ui,sans-serif;font-size:.8rem;color:#888;margin-top:.35rem}
     .ss-empty{color:#999;font-style:italic}
+    .ss-future{opacity:.28}
     </style>"""
 
-    def story_view(story, engine=None, live="", status="", numbers=True):
+    def story_view(story, engine=None, live="", status="", numbers=True, cut=None):
+        cut = len(story) if cut is None else cut
         parts = [STORY_CSS, '<div class="ss-pane">']
         if not story and not live:
             parts.append('<span class="ss-empty">Your story appears here. Type a premise, set the dials in the sidebar and press ✍ Write, or type your own opening and press Add.</span>')
         for i, e in enumerate(story, 1):
             cls = "ss-s" + (" ss-you" if e.get("by") == "you" else "") + (" ss-warn" if (e.get("guard") or {}).get("warn") else "")
+            cls += " ss-future" if i > cut else ""
             parts.append(f'<span class="{cls}" title="{html.escape(entry_summary(i, e))}">{html.escape(e["text"])}</span>')
             if numbers:
                 parts.append(f'<span class="ss-n">{i}</span>')
@@ -2204,6 +2264,8 @@ def _(
         parts.append("</div>")
         words = len(re.findall(r"\w+", story_text(story)))
         meta = [f"{len(story)} sentences · {words} words"]
+        if cut < len(story):
+            meta.append(f"knob at {cut}: the faded {len(story) - cut} will be replaced when you write")
         if engine is not None:
             meta.append(f"model: {engine.model_id}")
         if status:
@@ -2220,21 +2282,70 @@ def _(
         foot = f'<div class="ss-meta">{html.escape(note)}</div>' if note else ""
         return mo.Html(STORY_CSS + f'<div style="display:flex;gap:1rem">{col(t1, x1, live == 1)}{col(t2, x2, live == 2)}</div>' + foot)
 
-    def progress_view(stage, done, total, note=""):
-        titles = {
-            "download": "Downloading the model",
-            "load": "Loading the model",
-            "norms": "Measuring the size of the activations",
-            "dials": "Building the dials",
-        }
-        pct = min(99, int(100 * done / total)) if total else None
-        bar = (
-            f'<div style="height:8px;background:rgba(127,127,127,.2);border-radius:4px;overflow:hidden;margin-top:.3rem"><div style="height:8px;width:{pct}%;background:#3b82f6"></div></div>'
-            if pct is not None
-            else ""
+    class StartProgress:
+        """One progress bar for the whole start: download, load onto the GPU, measure, build dials.
+        Each step has an expected duration; the bar and the time left follow the real progress."""
+
+        STEPS = (
+            ("download", "Downloading the model"),
+            ("load", "Putting it on the GPU"),
+            ("norms", "Measuring the activations"),
+            ("dials", "Building the dials"),
         )
-        label = f" · {pct} %" if pct is not None else " …"
-        return mo.Html(f'<div style="font-family:system-ui;padding:.3rem 0"><b>{html.escape(titles.get(stage, stage))}</b>{label}<br><small>{html.escape(note)}</small>{bar}</div>')
+
+        def __init__(self, model_bytes=55e9):
+            self.t0 = time.time()
+            self.frac = {k: 0.0 for k, _ in self.STEPS}
+            self.stage, self.note = "download", ""
+            self.plan(model_bytes)
+
+        def plan(self, model_bytes):
+            gb = max(model_bytes, 1e9) / 1e9
+            self.expect = {"download": gb / 0.5, "load": max(5.0, gb / 2.0), "norms": 3.0, "dials": max(4.0, 16.0 * (gb / 55.0) ** 0.5)}
+
+        def update(self, stage, done, total, note=""):
+            if stage == "plan":
+                if done:
+                    self.plan(done)
+                return
+            keys = [k for k, _ in self.STEPS]
+            if stage not in keys:
+                return
+            for k in keys[: keys.index(stage)]:
+                self.frac[k] = 1.0
+            if total:
+                self.frac[stage] = max(self.frac[stage], min(1.0, done / total))
+            self.stage, self.note = stage, note
+
+        def fraction(self):
+            total = sum(self.expect.values())
+            return sum(self.expect[k] * self.frac[k] for k in self.expect) / total
+
+        def seconds_left(self):
+            return sum(self.expect[k] * (1.0 - self.frac[k]) for k in self.expect)
+
+        def step_number(self):
+            return [k for k, _ in self.STEPS].index(self.stage) + 1
+
+    def progress_view(tracker):
+        pct = min(99, int(100 * tracker.fraction()))
+        left = int(tracker.seconds_left())
+        left_txt = f"about {left // 60} min {left % 60:02d} s left" if left >= 60 else f"about {max(left, 1)} s left"
+        title = dict(tracker.STEPS)[tracker.stage]
+        steps = " · ".join(
+            ("✓ " if tracker.frac[k] >= 1.0 else ("▶ " if k == tracker.stage else "")) + label for k, label in tracker.STEPS
+        )
+        bar = (
+            '<div style="height:10px;background:rgba(127,127,127,.2);border-radius:5px;overflow:hidden;margin:.35rem 0">'
+            f'<div style="height:10px;width:{pct}%;background:#3b82f6;transition:width .8s"></div></div>'
+        )
+        return mo.Html(
+            '<div style="font-family:system-ui;padding:.3rem 0">'
+            f"<b>Getting the model ready · {pct} %</b> &nbsp;<span style='color:#888'>{left_txt}</span>{bar}"
+            f"<small>Step {tracker.step_number()} of 4: {html.escape(title)}"
+            + (f" · {html.escape(tracker.note)}" if tracker.note else "")
+            + f"</small><br><small style='color:#888'>{html.escape(steps)}</small></div>"
+        )
 
     def error_view(title, exc):
         import traceback
@@ -2275,12 +2386,14 @@ def _(
                 )
             engine = SteerEngine(choice)
         engine.load(progress)
-        progress("norms", 0, 0, "reading 32 story fragments")
+        progress("norms", 0, 1, "")
         engine.calibrate_norms()
+        progress("norms", 1, 1, "")
         t0 = time.time()
         for i, spec in enumerate(bank):
             progress("dials", i, len(bank), spec["name"])
             engine.build_dial(spec)
+        progress("dials", len(bank), len(bank), "")
         engine.stats["dials_s"] = round(time.time() - t0, 1)
         return engine
 
@@ -2437,6 +2550,7 @@ def _(
         return mo.md("**Blind tally** (A = the left-hand choice when you started the round)\n" + "\n".join(lines))
     return (
         STORY_CSS,
+        StartProgress,
         calibrate_dial,
         calibration_view,
         compare_pair,
@@ -2466,10 +2580,12 @@ def _(BUILTIN_NAMES, BUILTIN_PRESETS, builtin_dials, new_score):
     get_score, set_score = mo.state(new_score())
     get_props, set_props = mo.state([])
     get_note, set_note = mo.state("")
+    get_auto, set_auto = mo.state(0)
     clicks = {}  # last handled click count per action button
     shown = {}  # last result of each action, shown again when its cell re-runs
     return (
         clicks,
+        get_auto,
         get_bank,
         get_cands,
         get_engine,
@@ -2482,6 +2598,7 @@ def _(BUILTIN_NAMES, BUILTIN_PRESETS, builtin_dials, new_score):
         get_score,
         get_story,
         get_vals,
+        set_auto,
         set_bank,
         set_cands,
         set_engine,

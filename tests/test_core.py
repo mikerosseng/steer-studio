@@ -293,3 +293,31 @@ def test_ui_make_drops_unknown_options():
     assert G["ui_make"](ctor, label="x", value=1, rows=3, inline=True) == ("x", 1)
     with pytest.raises(TypeError):
         G["ui_make"](ctor, nonsense=1)
+
+
+def test_start_progress_tracker():
+    sp = G["StartProgress"](55e9)
+    seen = []
+    sp.update("download", 0, 0, "checking")
+    seen.append((sp.fraction(), sp.seconds_left()))
+    for done in (10e9, 30e9, 55e9):
+        sp.update("download", done, 55e9, "x")
+        seen.append((sp.fraction(), sp.seconds_left()))
+    sp.update("plan", 55.6e9, 0)
+    sp.update("load", 10, 27.5)
+    seen.append((sp.fraction(), sp.seconds_left()))
+    assert sp.step_number() == 2 and sp.frac["download"] == 1.0
+    sp.update("norms", 1, 1)
+    sp.update("dials", 5, 11, "mood")
+    seen.append((sp.fraction(), sp.seconds_left()))
+    sp.update("dials", 11, 11)
+    fr = [a for a, _ in seen] + [sp.fraction()]
+    left = [b for _, b in seen] + [sp.seconds_left()]
+    assert fr == sorted(fr) and left == sorted(left, reverse=True)
+    assert sp.fraction() == pytest.approx(1.0) and sp.seconds_left() == pytest.approx(0.0)
+    assert 150 < G["StartProgress"](55e9).seconds_left() < 170  # about 3 minutes expected for the 27B
+    cached = G["StartProgress"](19e9)
+    cached.update("load", 1, 10)
+    assert cached.frac["download"] == 1.0 and cached.step_number() == 2
+    html_out = G["progress_view"](sp).value
+    assert "Step 4 of 4" in html_out and "✓ Downloading the model" in html_out
